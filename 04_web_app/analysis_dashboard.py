@@ -21,12 +21,13 @@ def panorama():
         '<div class="tech-row">'
         '<span class="tech-pill">Spark SQL 全量聚合</span>'
         '<span class="tech-pill">129 国/地区 ISO-3</span>'
-        '<span class="tech-pill">贝叶斯去偏 Z · 耦合分歧 C</span>'
+        '<span class="tech-pill">分歧标尺 0-100 · 有效样本 ≥20</span>'
         '</div></div>',
         unsafe_allow_html=True,
     )
 
-    region_stats = load('region_stats')
+    pano = data.panorama_rated_stats(min_ratings=20)
+    region_stats = pano['region']
     agg_world = charts.aggregate_world_regions(region_stats)
 
     # ── 1. Hero C-Position: Interactive World Map / 3D Globe + Regional Leaderboard ──
@@ -46,6 +47,8 @@ def panorama():
             label_visibility='collapsed',
         ) or '世界平面'
 
+    st.caption(f'统计口径：全库 140,502 部影片按产区收录计数；平均口碑与 0–100 分歧指数基于有效评分影片（≥{pano["min_ratings"]} 样本，共 {pano["rated_total"]:,} 部）计算，剔除无评分长尾干扰。')
+
     metric_key = {'分歧指数': 'avg_controversy', '平均口碑': 'avg_bayesian_rating', '影片产量': 'movie_count'}[metric_label]
     proj_key = 'natural earth' if '平面' in proj_label else 'orthographic'
 
@@ -62,31 +65,30 @@ def panorama():
             r_name = html.escape(str(row['region']))
             cnt = int(row['movie_count'])
             rat = float(row['avg_bayesian_rating'])
-            con = float(row['avg_controversy'])
-            div_idx = data.divergence_index(con)
+            div_idx = float(row['divergence_idx'])
             rep_title = reps.get(str(row['region']), {}).get('hit') or str(row['top_consensus_movie'])
-            gem = html.escape(rep_title[:12])
-            pct = min(100, int(div_idx / 25 * 100))
-            bar_color = '#10B981' if con < 0.10 else ('#F59E0B' if con < 0.14 else '#F43F5E')
+            gem = html.escape(rep_title[:10])
+            pct = min(100, max(8, int(round(div_idx))))
+            bar_color = '#10B981' if div_idx <= 35 else ('#38BDF8' if div_idx <= 42 else ('#F59E0B' if div_idx <= 47 else '#FB7185'))
             rows_html.append(
                 f'<div class="rank-row">'
                 f'<div class="rank-top"><span class="rank-idx">{idx + 1:02d}</span>'
                 f'<span class="rank-name">{r_name}</span>'
                 f'<span class="rank-meta">{cnt:,}部 · ★{rat:.2f}</span></div>'
                 f'<div class="rank-sub"><div class="mini-bar"><div style="width:{pct}%;background:{bar_color}"></div></div>'
-                f'<span class="rank-gem">分歧 {div_idx} · {gem}</span></div>'
+                f'<span class="rank-gem">分歧 {int(round(div_idx))}/100 · {gem}</span></div>'
                 f'</div>'
             )
         st.markdown(
             '<div class="glass-card rank-card">'
-            '<div class="card-kicker">主要产区生态 TOP 8</div>'
+            '<div class="card-kicker">主要产区生态 TOP 8 (0-100 标尺)</div>'
             + ''.join(rows_html)
             + '</div>',
             unsafe_allow_html=True,
         )
 
     # ── 2. Genre Dual-Column Analytics ──
-    stats = load('genre_controversy').sort_values('movie_count', ascending=False)
+    stats = pano['genre'].sort_values('movie_count', ascending=False)
     f1, f2, f3 = st.columns([1.2, 2.8, 1.0])
     with f1:
         minimum = st.slider('最少收录影片', 20, 1000, 150, step=10)
@@ -116,9 +118,9 @@ def panorama():
     with h1:
         regions = st.multiselect('矩阵产区', r_names[:40], default=r_names[:12])
     with h2:
-        threshold = st.number_input('样本下限', min_value=5, value=20, step=5)
+        threshold = st.number_input('有效影片下限', min_value=5, value=20, step=5)
 
-    cross = load('genre_region_stats')
+    cross = pano['cross']
     filtered = cross[cross.genre.isin(selected) & cross.region.isin(regions)]
     if len(filtered):
         with st.container(border=True):
@@ -185,7 +187,12 @@ def overview():
             show(charts.coverage_and_landmine(model_df, landmine_df))
     with f:
         trace_all = load('rerank_trace')
-        user_ids = trace_all['user_id'].drop_duplicates().tolist()
+        user_ids = (
+            trace_all.groupby('user_id')['controversy_score']
+            .apply(lambda s: int((s > 0.05).sum()))
+            .sort_values(ascending=False)
+            .index.tolist()
+        )
         u_map = {}
         for uid in user_ids:
             tau = float(trace_all.loc[trace_all['user_id'] == uid, 'tolerance_tau'].iloc[0])
@@ -218,9 +225,11 @@ def overview():
         sp_id = str(m_idx.loc['Spark_YARN_GBT', 'yarn_app_id']) if 'Spark_YARN_GBT' in m_idx.index else 'YARN'
         sp_auc = f'{float(m_idx.loc["Spark_YARN_GBT", "roc_auc"]):.4f}' if 'Spark_YARN_GBT' in m_idx.index else '-'
 
+        best_name = charts.ML_SHORT_NAMES.get(str(best_row['model']), str(best_row['model']))
+        best_gauc_name = charts.ML_SHORT_NAMES.get(str(best_gauc_row['model']), str(best_gauc_row['model']))
         mk1, mk2, mk3, mk4 = st.columns(4, gap='small')
-        mk1.metric('最优测试 ROC-AUC', f'{float(best_row["roc_auc"]):.4f}', f'{best_row["model"]} (较纯ALS +{(float(best_row["roc_auc"]) - als_auc) * 100:.2f}pp)')
-        mk2.metric('最优用户内 GAUC', f'{float(best_gauc_row["gauc"]):.4f}', f'{best_gauc_row["model"]} (同用户精排精度)')
+        mk1.metric('最优测试 ROC-AUC', f'{float(best_row["roc_auc"]):.4f}', f'{best_name} (较纯ALS +{(float(best_row["roc_auc"]) - als_auc) * 100:.2f}pp)')
+        mk2.metric('最优用户内 GAUC', f'{float(best_gauc_row["gauc"]):.4f}', f'{best_gauc_name} (同用户精排精度)')
         mk3.metric('Spark YARN GBT', sp_auc, f'2 Worker 分布式 · {sp_id[-13:]}')
         mk4.metric('精排特征维数', '21 稠密 + 18 稀疏', '协同 · 贝叶斯 · 分歧 × 容忍度')
 

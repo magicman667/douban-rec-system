@@ -134,6 +134,7 @@ h2, h3 { font-weight: 600 !important; color: #f1f5f9 !important; letter-spacing:
 [data-testid="stMetricLabel"] { font-size: 11.5px !important; color: var(--muted) !important; letter-spacing: 0.03em; }
 [data-testid="stMetricValue"] { font-size: 1.48rem !important; font-weight: 700 !important; color: #f8fafc !important; }
 [data-testid="stMetricDelta"] { font-size: 11px !important; }
+[data-testid="stMetricDelta"] svg { display: none !important; }
 
 /* Glass Containers */
 [data-testid="stVerticalBlockBorderWrapper"] {
@@ -151,18 +152,18 @@ h2, h3 { font-weight: 600 !important; color: #f1f5f9 !important; letter-spacing:
   margin-bottom: 10px;
   box-shadow: 0 12px 30px rgba(0, 0, 0, 0.30);
 }
-.rank-card { height: 468px; overflow-y: auto; padding: 14px 15px; margin-bottom: 0; }
+.rank-card { min-height: 468px; padding: 13px 15px; margin-bottom: 0; }
 .card-kicker {
   font-size: 11px; font-weight: 700; letter-spacing: 0.1em; color: var(--gold);
-  text-transform: uppercase; margin-bottom: 10px;
+  text-transform: uppercase; margin-bottom: 8px;
 }
-.rank-row { padding: 7px 0; border-bottom: 1px solid rgba(148, 163, 184, 0.08); }
-.rank-row:last-child { border-bottom: none; }
+.rank-row { padding: 5.5px 0; border-bottom: 1px solid rgba(148, 163, 184, 0.08); }
+.rank-row:last-child { border-bottom: none; padding-bottom: 0; }
 .rank-top { display: flex; align-items: center; gap: 8px; font-size: 12.5px; }
 .rank-idx { font-family: monospace; font-size: 11px; color: var(--gold); font-weight: 700; width: 20px; }
 .rank-name { font-weight: 600; color: #f1f5f9; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .rank-meta { font-size: 11px; color: #94a3b8; white-space: nowrap; }
-.rank-sub { display: flex; align-items: center; gap: 8px; margin-top: 4px; padding-left: 28px; }
+.rank-sub { display: flex; align-items: center; gap: 8px; margin-top: 2px; padding-left: 28px; }
 .mini-bar { width: 52px; height: 4px; background: rgba(148,163,184,0.16); border-radius: 99px; overflow: hidden; flex-shrink: 0; }
 .mini-bar > div { height: 100%; border-radius: 99px; }
 .rank-gem { font-size: 10.5px; color: #94a3b8; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -950,7 +951,7 @@ def hall():
                 '搜电影',
                 key='catalog_query_box',
                 max_chars=120,
-                placeholder='输入片名、导演、主演、国家或标签（回车即时搜索全库 14 万部电影）…',
+                placeholder='输入片名、导演、主演或标签（回车搜全库 14 万部）…',
                 label_visibility='collapsed',
             )
         with c2:

@@ -63,23 +63,36 @@ def aggregate_world_regions(region_frame):
     df = region_frame.copy()
     df['iso_code'] = df['iso_code'].fillna('').astype(str).str.strip()
     df = df[df['iso_code'].str.len() == 3].copy()
-    df['w_rating'] = df['avg_bayesian_rating'] * df['movie_count']
-    df['w_contro'] = df['avg_controversy'] * df['movie_count']
+    if 'rated_count' in df.columns:
+        df['rated_count'] = df['rated_count'].fillna(0).astype(int)
+        weight = df['rated_count'].where(df['rated_count'] > 0, df['movie_count'])
+    else:
+        df['rated_count'] = df['movie_count'].astype(int)
+        weight = df['movie_count']
+    if 'divergence_idx' not in df.columns:
+        df['divergence_idx'] = df['avg_controversy'].apply(divergence_index_float)
+    df['_w'] = weight.clip(lower=1)
+    df['w_rating'] = df['avg_bayesian_rating'] * df['_w']
+    df['w_contro'] = df['avg_controversy'] * df['_w']
+    df['w_div'] = df['divergence_idx'] * df['_w']
     agg = (
         df.sort_values('movie_count', ascending=False)
         .groupby('iso_code', as_index=False)
         .agg(
             region=('name', 'first'),
             movie_count=('movie_count', 'sum'),
+            rated_count=('rated_count', 'sum'),
+            w_sum=('_w', 'sum'),
             w_rating=('w_rating', 'sum'),
             w_contro=('w_contro', 'sum'),
+            w_div=('w_div', 'sum'),
             top_consensus_movie=('top_consensus_movie', 'first'),
             top_polarizing_movie=('top_polarizing_movie', 'first'),
         )
     )
-    agg['avg_bayesian_rating'] = (agg['w_rating'] / agg['movie_count']).round(3)
-    agg['avg_controversy'] = (agg['w_contro'] / agg['movie_count']).round(4)
-    agg['divergence_idx'] = agg['avg_controversy'].apply(divergence_index_float).round(1)
+    agg['avg_bayesian_rating'] = (agg['w_rating'] / agg['w_sum']).round(3)
+    agg['avg_controversy'] = (agg['w_contro'] / agg['w_sum']).round(4)
+    agg['divergence_idx'] = (agg['w_div'] / agg['w_sum']).round(1)
     agg['log_count'] = agg['movie_count'].apply(lambda v: math.log10(max(1, int(v))))
     return agg.sort_values('movie_count', ascending=False).reset_index(drop=True)
 
@@ -93,9 +106,14 @@ def world_map(region_frame, metric='avg_controversy', projection='natural earth'
     agg['top_polarizing_movie'] = agg.apply(
         lambda r: reps.get(str(r['region']), {}).get('polarizing') or str(r['top_polarizing_movie']), axis=1
     )
+    valid_div = agg.loc[agg['rated_count'] >= 5, 'divergence_idx']
+    if len(valid_div) >= 5 and float(valid_div.median()) >= 30.0:
+        div_range = (max(25.0, round(float(valid_div.quantile(0.08)), 0)), min(70.0, round(float(valid_div.quantile(0.95)) + 2.0, 0)))
+    else:
+        div_range = (5.0, 23.0)
     configs = {
-        'avg_controversy': ('divergence_idx', '分歧指数 (0-100)', ['#0C2D48', '#14B8A6', '#F59E0B', '#F43F5E'], (5.0, 23.0)),
-        'avg_bayesian_rating': ('avg_bayesian_rating', '贝叶斯口碑', ['#1E293B', '#38BDF8', '#10B981', '#F59E0B'], (3.1, 3.75)),
+        'avg_controversy': ('divergence_idx', '分歧指数 (0-100)', ['#0C2D48', '#14B8A6', '#F59E0B', '#F43F5E'], div_range),
+        'avg_bayesian_rating': ('avg_bayesian_rating', '贝叶斯口碑', ['#1E293B', '#38BDF8', '#10B981', '#F59E0B'], (2.95, 3.80)),
         'movie_count': ('log_count', '影片规模 (log₁₀)', ['#0F172A', '#1D4ED8', '#38BDF8', '#F59E0B'], (0.0, 4.65)),
     }
     col, bar_title, scale, crange = configs.get(metric, configs['avg_controversy'])
@@ -105,7 +123,7 @@ def world_map(region_frame, metric='avg_controversy', projection='natural earth'
         locations='iso_code',
         color=col,
         hover_name='region',
-        custom_data=['movie_count', 'avg_bayesian_rating', 'avg_controversy', 'top_consensus_movie', 'top_polarizing_movie', 'divergence_idx'],
+        custom_data=['movie_count', 'avg_bayesian_rating', 'avg_controversy', 'top_consensus_movie', 'top_polarizing_movie', 'divergence_idx', 'rated_count'],
         color_continuous_scale=scale,
         range_color=crange,
         projection=projection,
@@ -115,10 +133,10 @@ def world_map(region_frame, metric='avg_controversy', projection='natural earth'
         marker_line_width=0.6,
         hovertemplate=(
             '<b>%{hovertext}</b><br>'
-            '收录影片：%{customdata[0]:,} 部<br>'
+            '全库收录：%{customdata[0]:,} 部（有效评分 %{customdata[6]:,} 部）<br>'
             '平均口碑：%{customdata[1]:.2f} / 5<br>'
-            '分歧指数：%{customdata[5]:.1f} / 100 (原始 C=%{customdata[2]:.3f})<br>'
-            '共识代表：%{customdata[3]}<br>'
+            '分歧指数：<b>%{customdata[5]:.1f} / 100</b> (原始 C=%{customdata[2]:.3f})<br>'
+            '代表佳作：%{customdata[3]}<br>'
             '争议代表：%{customdata[4]}<extra></extra>'
         ),
     )
@@ -261,10 +279,16 @@ def genre_rating(frame, mode='ratio'):
 
 def bubble(frame):
     df = frame.copy()
-    df['divergence_idx'] = df['avg_controversy'].apply(divergence_index_float).round(1)
+    if 'divergence_idx' not in df.columns:
+        df['divergence_idx'] = df['avg_controversy'].apply(divergence_index_float).round(1)
+    if 'rated_count' not in df.columns:
+        df['rated_count'] = df['movie_count']
     med_x = float(df['avg_bayesian_rating'].median())
     med_y = float(df['divergence_idx'].median())
     y_min, y_max = float(df['divergence_idx'].min()), float(df['divergence_idx'].max())
+    x_min, x_max = float(df['avg_bayesian_rating'].min()), float(df['avg_bayesian_rating'].max())
+    y_span = max(3.0, y_max - y_min)
+    x_span = max(0.25, x_max - x_min)
     fig = px.scatter(
         df,
         x='avg_bayesian_rating',
@@ -272,35 +296,52 @@ def bubble(frame):
         size='movie_count',
         text='genre',
         hover_name='genre',
-        size_max=42,
+        size_max=40,
         color='divergence_idx',
         color_continuous_scale=['#14B8A6', '#38BDF8', '#F59E0B', '#F43F5E'],
-        custom_data=['movie_count', 'avg_controversy'],
+        custom_data=['movie_count', 'avg_controversy', 'rated_count'],
         labels={'avg_bayesian_rating': '贝叶斯口碑 (1～5)', 'divergence_idx': '平均分歧指数 (0-100)'},
     )
+    pos_map = {'冒险': 'middle left', '爱情': 'top right', '动作': 'top center', '科幻': 'bottom center', '喜剧': 'middle right', '犯罪': 'bottom center'}
+    text_pos = [pos_map.get(str(g), 'top center') for g in df['genre']]
     fig.update_traces(
-        textposition='top center',
+        textposition=text_pos,
+        cliponaxis=False,
         textfont=dict(size=11, color='#E2E8F0'),
         marker=dict(line=dict(width=1.2, color='rgba(255,255,255,0.35)'), opacity=0.88),
-        hovertemplate='<b>%{hovertext}</b><br>影片数：%{customdata[0]:,}<br>平均口碑：%{x:.2f}<br>分歧指数：%{y:.1f} / 100 (原始 C=%{customdata[1]:.3f})<extra></extra>',
+        hovertemplate='<b>%{hovertext}</b><br>全库收录：%{customdata[0]:,} 部（有效评分 %{customdata[2]:,} 部）<br>平均口碑：%{x:.2f} / 5<br>分歧指数：<b>%{y:.1f} / 100</b> (原始 C=%{customdata[1]:.3f})<extra></extra>',
     )
     fig.add_vline(x=med_x, line_dash='dot', line_color='rgba(148,163,184,0.35)')
     fig.add_hline(y=med_y, line_dash='dot', line_color='rgba(148,163,184,0.35)')
-    fig.update_yaxes(range=[max(0.0, y_min - 2.0), y_max + 2.5])
+    fig.add_annotation(
+        x=x_min - x_span * 0.06, y=y_max + y_span * 0.22,
+        text='高分歧 · 低口碑区', showarrow=False, xanchor='left',
+        font=dict(size=10, color='#FDA4AF'),
+    )
+    fig.add_annotation(
+        x=x_max + x_span * 0.08, y=max(0.0, y_min - y_span * 0.16),
+        text='稳妥 · 高口碑区', showarrow=False, xanchor='right',
+        font=dict(size=10, color='#34D399'),
+    )
+    fig.update_xaxes(range=[x_min - x_span * 0.12, x_max + x_span * 0.14])
+    fig.update_yaxes(range=[max(0.0, y_min - y_span * 0.25), y_max + y_span * 0.30])
     fig.update_coloraxes(showscale=False)
-    return style(fig, '题材口碑 × 分歧四象限', height=390)
+    return style(fig, '题材口碑 × 分歧四象限 (0-100)', height=390)
 
 
 def heatmap(frame, minimum=20):
     values = frame.pivot(index='genre', columns='region', values='avg_controversy')
     counts = frame.pivot(index='genre', columns='region', values='movie_count').reindex_like(values)
-    div_vals = values.map(lambda v: divergence_index_float(v) if pd.notna(v) else float('nan'))
+    if 'divergence_idx' in frame.columns:
+        div_vals = frame.pivot(index='genre', columns='region', values='divergence_idx').reindex_like(values)
+    else:
+        div_vals = values.map(lambda v: divergence_index_float(v) if pd.notna(v) else float('nan'))
     masked = div_vals.mask(counts < minimum)
     valid = masked.stack()
-    zmin = float(valid.quantile(0.05)) if len(valid) else 0.0
-    zmax = float(valid.quantile(0.95)) if len(valid) else 35.0
+    zmin = float(valid.quantile(0.05)) if len(valid) else 30.0
+    zmax = float(valid.quantile(0.95)) if len(valid) else 60.0
     if zmax <= zmin:
-        zmin, zmax = 0.0, max(35.0, zmax + 5.0)
+        zmin, zmax = 0.0, max(50.0, zmax + 5.0)
 
     text_vals = masked.map(lambda v: f'{v:.0f}' if pd.notna(v) else '')
     custom = np.dstack([counts.fillna(0).to_numpy(), values.fillna(0).to_numpy()])
@@ -317,8 +358,8 @@ def heatmap(frame, minimum=20):
             zmin=zmin,
             zmax=zmax,
             hoverongaps=False,
-            hovertemplate='<b>%{y} · %{x}</b><br>分歧指数：%{z:.1f} / 100<br>原始 C：%{customdata[1]:.3f}<br>影片数：%{customdata[0]:.0f}<extra></extra>',
-            colorbar=dict(title='分歧指数', thickness=11, tickfont=dict(size=10, color='#94A3B8')),
+            hovertemplate='<b>%{y} · %{x}</b><br>分歧指数：<b>%{z:.1f} / 100</b><br>原始 C：%{customdata[1]:.3f}<br>有效影片数：%{customdata[0]:.0f} 部<extra></extra>',
+            colorbar=dict(title='分歧指数 (0-100)', thickness=11, tickfont=dict(size=10, color='#94A3B8')),
         )
     )
     return style(fig, '产区 × 题材分歧矩阵 (0-100)', height=410, margin=dict(l=20, r=18, t=46, b=36))
@@ -363,40 +404,64 @@ def coverage_and_landmine(model_df, landmine_df):
     l = landmine_df.set_index('model').reindex([k for k in order if k in set(landmine_df['model'])]).reset_index()
     labels = [MODEL_LABELS.get(k, k) for k in m['model']]
     colors = [MODEL_COLORS.get(k, '#64748B') for k in m['model']]
+    cov_vals = (m['coverage_10'] * 100.0).tolist()
+    lm_vals = (l['landmine_10'] * 1000.0).tolist()
 
     fig = go.Figure()
     fig.add_trace(
         go.Bar(
             name='长尾覆盖率 (%)',
             x=labels,
-            y=m['coverage_10'] * 100.0,
+            y=cov_vals,
             marker_color=colors,
-            text=(m['coverage_10'] * 100.0).map(lambda v: f'{v:.1f}%'),
-            textposition='outside',
-            cliponaxis=False,
-            textfont=dict(size=11, color='#F8FAFC'),
+            text=[f'{v:.1f}%' if i != 0 else '' for i, v in enumerate(cov_vals)],
+            textposition='inside',
+            insidetextanchor='middle',
+            textfont=dict(size=11, color='#070C18'),
             hovertemplate='<b>%{x}</b><br>全库覆盖率：%{y:.2f}%<extra></extra>',
         )
     )
+    # Put clear outside label for tall Ours bar and tiny B1/B2/B3 bars without colliding with scatter line
+    fig.data[0].text = [f'{v:.1f}%' if v >= 10 else '' for v in cov_vals]
+    fig.data[0].textposition = 'outside'
+    fig.data[0].cliponaxis = False
+    fig.data[0].textfont = dict(size=11, color='#F8FAFC')
     fig.add_trace(
         go.Scatter(
             name='稳妥用户踩雷率 (‰)',
             x=labels,
-            y=l['landmine_10'] * 1000.0,
+            y=lm_vals,
             yaxis='y2',
-            mode='lines+markers+text',
+            mode='lines+markers',
             cliponaxis=False,
             line=dict(color='#FB7185', width=2.5),
             marker=dict(size=9, color='#FB7185', line=dict(color='#060913', width=1.5)),
-            text=(l['landmine_10'] * 1000.0).map(lambda v: f'{v:.2f}‰'),
-            textposition='top center',
-            textfont=dict(size=10, color='#FDA4AF'),
             hovertemplate='<b>%{x}</b><br>稳妥踩雷率：%{y:.3f}‰<extra></extra>',
         )
     )
+    # Non-overlapping annotations for both bar (<10%) and landmine points
+    for lbl, cov, lm in zip(labels, cov_vals, lm_vals):
+        if cov < 10:
+            fig.add_annotation(
+                x=lbl, y=cov, yref='y',
+                text=f'<b>{cov:.1f}%</b>',
+                showarrow=False,
+                yshift=10 if (cov > 1 and lm < 0.15) else (10 if cov < 1 else -14),
+                font=dict(size=10, color='#E2E8F0'),
+            )
+        fig.add_annotation(
+            x=lbl, y=lm, yref='y2',
+            text=f'<b>{lm:.2f}‰</b>',
+            showarrow=False,
+            yshift=24 if cov < 1 else 16,
+            font=dict(size=10, color='#FFE4E6'),
+            bgcolor='rgba(15, 23, 42, 0.82)',
+            bordercolor='rgba(251, 113, 133, 0.45)',
+            borderpad=2,
+        )
     fig.update_layout(
-        yaxis=dict(title='覆盖率 (%)', gridcolor=GRID_COLOR, range=[0, max(1.0, float((m['coverage_10'] * 100.0).max()) * 1.22)]),
-        yaxis2=dict(title='踩雷率 (‰)', overlaying='y', side='right', showgrid=False, range=[0, max(0.1, float((l['landmine_10'] * 1000.0).max()) * 1.26)], tickfont=dict(color='#FDA4AF')),
+        yaxis=dict(title='覆盖率 (%)', gridcolor=GRID_COLOR, range=[0, max(1.0, max(cov_vals) * 1.24)]),
+        yaxis2=dict(title='踩雷率 (‰)', overlaying='y', side='right', showgrid=False, range=[-0.06, max(0.1, max(lm_vals) * 1.32)], tickfont=dict(color='#FDA4AF')),
     )
     style(fig, '长尾覆盖率 ↑ 与稳妥防踩雷 ↓', height=355, margin=dict(l=20, r=46, t=46, b=58))
     fig.update_layout(legend=dict(orientation='h', y=-0.18, yanchor='top', x=0.5, xanchor='center'))
@@ -408,6 +473,10 @@ def rerank_flow(trace_df, movie_titles):
     df = dedup[dedup['rank_after'] <= 10].head(10).copy()
     if not len(df):
         df = dedup.head(10).copy()
+
+    def _y(rank_val):
+        return float(rank_val) if rank_val <= 10 else 10.6 + (float(rank_val) - 10.0) * 0.14
+
     fig = go.Figure()
     for _, row in df.iterrows():
         mid = int(row['movie_id'])
@@ -415,23 +484,29 @@ def rerank_flow(trace_df, movie_titles):
         rb, ra = int(row['rank_before']), int(row['rank_after'])
         delta = rb - ra
         color = '#10B981' if delta > 0 else ('#F43F5E' if delta < 0 else '#64748B')
-        width = 2.8 if abs(delta) >= 2 else 1.6
+        width = 2.6 if abs(delta) >= 2 else 1.6
         fig.add_trace(
             go.Scatter(
                 x=['重排前 (RRF)', '重排后 (TDC-Rec)'],
-                y=[rb, ra],
+                y=[_y(rb), _y(ra)],
                 mode='lines+markers+text',
                 line=dict(color=color, width=width),
                 marker=dict(size=7, color=color),
-                text=[f'#{rb}', f'#{ra} {title}'],
+                text=[f'#{rb} ', f' #{ra} {title}'],
                 textposition=['middle left', 'middle right'],
-                textfont=dict(size=10, color='#E2E8F0'),
+                textfont=dict(size=10.5, color='#E2E8F0'),
                 showlegend=False,
                 hovertemplate=f'<b>{title}</b><br>位次：#{rb} → #{ra}<br>分歧指数：{divergence_index(row["controversy_score"])}/100 (原始 C={row["controversy_score"]:.3f})<extra></extra>',
             )
         )
-    fig.update_yaxes(autorange='reversed', title_text='排名位次', dtick=2)
-    fig.update_xaxes(range=[-0.22, 1.72])
+    max_y = max([_y(int(v)) for v in df['rank_before'].tolist() + df['rank_after'].tolist()] or [10.0])
+    fig.update_yaxes(
+        range=[max_y + 0.9, 0.2],
+        title_text='Top-10 排名位次',
+        tickvals=[1, 3, 5, 7, 10],
+        ticktext=['#1', '#3', '#5', '#7', '#10'],
+    )
+    fig.update_xaxes(range=[-0.26, 1.78])
     return style(fig, 'TDC-Rec 非对称风险重排位次变化', height=360, margin=dict(l=34, r=18, t=46, b=24))
 
 
@@ -458,8 +533,8 @@ def arch_benchmark(wc_df, parallel_df, bench_dict):
     )
     fig1.update_traces(textposition='outside', cliponaxis=False, textfont=dict(size=11, color='#F8FAFC'))
     fig1.update_xaxes(range=[0, float(df['耗时 (秒)'].max()) * 1.26])
-    style(fig1, '离线批计算与 YARN 并行实测', height=315, margin=dict(l=18, r=36, t=46, b=56))
-    fig1.update_layout(legend=dict(orientation='h', y=-0.22, yanchor='top', x=0.5, xanchor='center'))
+    style(fig1, '离线批计算与 YARN 并行实测', height=330, margin=dict(l=18, r=36, t=46, b=76))
+    fig1.update_layout(legend=dict(orientation='h', y=-0.30, yanchor='top', x=0.5, xanchor='center'))
 
     lat_rows = [
         {'接口': '双向量推荐', 'P50 (ms)': bench_dict['recommendations']['p50_ms'], 'P95 (ms)': bench_dict['recommendations']['p95_ms']},
@@ -473,14 +548,14 @@ def arch_benchmark(wc_df, parallel_df, bench_dict):
         y='延迟 (ms)',
         color='分位',
         barmode='group',
-        text=lat_df['延迟 (ms)'].map(lambda v: f'{v:.1f}ms'),
+        text=lat_df['延迟 (ms)'].map(lambda v: f'{v:.2f}ms' if v < 0.1 else f'{v:.1f}ms'),
         color_discrete_map={'P50 (ms)': '#10B981', 'P95 (ms)': '#F59E0B'},
         labels={'接口': '', '延迟 (ms)': '在线响应 (ms)'},
     )
     fig2.update_traces(textposition='outside', cliponaxis=False, textfont=dict(size=11, color='#F8FAFC'))
     fig2.update_yaxes(range=[0, float(lat_df['延迟 (ms)'].max()) * 1.25])
-    style(fig2, 'Weaviate + MongoDB 毫秒级在线延迟', height=315, margin=dict(l=18, r=18, t=46, b=56))
-    fig2.update_layout(legend=dict(orientation='h', y=-0.22, yanchor='top', x=0.5, xanchor='center'))
+    style(fig2, 'Weaviate + MongoDB 毫秒级在线延迟', height=330, margin=dict(l=18, r=18, t=46, b=76))
+    fig2.update_layout(legend=dict(orientation='h', y=-0.26, yanchor='top', x=0.5, xanchor='center'))
     return fig1, fig2
 
 

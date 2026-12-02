@@ -441,6 +441,82 @@ def region_representative_movies():
     return reps
 
 
+@lru_cache(maxsize=2)
+def panorama_rated_stats(min_ratings=20):
+    """Compute 0-100 divergence & Bayesian rating stats on reliably rated films (excluding 0-rating longtail)."""
+    df = load_catalog_df()
+    rated = df[df['rating_count'] >= int(min_ratings)][['regions_list', 'genres_list', 'bayesian_rating', 'controversy_score']].copy()
+    rated['div_idx'] = rated['controversy_score'].apply(divergence_index_float)
+
+    # 1. Region stats on rated films, merged onto region_stats.csv (preserving ISO-3 & full movie_count)
+    r_rows = []
+    for r_list, b_val, c_val, d_val in zip(rated['regions_list'], rated['bayesian_rating'], rated['controversy_score'], rated['div_idx']):
+        for r in r_list:
+            r_rows.append((r, b_val, c_val, d_val))
+    r_agg = pd.DataFrame(r_rows, columns=['name', 'b', 'c', 'd']).groupby('name', as_index=False).agg(
+        rated_count=('d', 'count'),
+        rated_bayes=('b', 'mean'),
+        rated_contro=('c', 'mean'),
+        rated_div=('d', 'mean'),
+    )
+    region_base = read_csv('region_stats').copy()
+    region_df = region_base.merge(r_agg, on='name', how='left')
+    has_r = region_df['rated_count'].fillna(0) >= 3
+    region_df['rated_count'] = region_df['rated_count'].fillna(0).astype(int)
+    region_df['avg_bayesian_rating'] = region_df['rated_bayes'].where(has_r, region_df['avg_bayesian_rating']).round(3)
+    region_df['avg_controversy'] = region_df['rated_contro'].where(has_r, region_df['avg_controversy']).round(4)
+    region_df['divergence_idx'] = region_df['rated_div'].where(
+        has_r, region_df['avg_controversy'].apply(divergence_index_float)
+    ).round(1)
+    region_df = region_df.drop(columns=['rated_bayes', 'rated_contro', 'rated_div'])
+
+    # 2. Genre stats on rated films, merged onto genre_controversy.csv
+    g_rows = []
+    for g_list, b_val, c_val, d_val in zip(rated['genres_list'], rated['bayesian_rating'], rated['controversy_score'], rated['div_idx']):
+        for g in g_list:
+            g_rows.append((g, b_val, c_val, d_val))
+    g_agg = pd.DataFrame(g_rows, columns=['genre', 'b', 'c', 'd']).groupby('genre', as_index=False).agg(
+        rated_count=('d', 'count'),
+        rated_bayes=('b', 'mean'),
+        rated_contro=('c', 'mean'),
+        rated_div=('d', 'mean'),
+    )
+    genre_base = read_csv('genre_controversy').copy()
+    genre_df = genre_base.merge(g_agg, on='genre', how='left')
+    has_g = genre_df['rated_count'].fillna(0) >= 5
+    genre_df['rated_count'] = genre_df['rated_count'].fillna(0).astype(int)
+    genre_df['avg_bayesian_rating'] = genre_df['rated_bayes'].where(has_g, genre_df['avg_bayesian_rating']).round(3)
+    genre_df['avg_controversy'] = genre_df['rated_contro'].where(has_g, genre_df['avg_controversy']).round(4)
+    genre_df['divergence_idx'] = genre_df['rated_div'].where(
+        has_g, genre_df['avg_controversy'].apply(divergence_index_float)
+    ).round(1)
+    genre_df = genre_df.drop(columns=['rated_bayes', 'rated_contro', 'rated_div'])
+
+    # 3. Region x Genre matrix on rated films
+    pair_rows = []
+    for r_list, g_list, c_val, d_val in zip(rated['regions_list'], rated['genres_list'], rated['controversy_score'], rated['div_idx']):
+        if not r_list or not g_list:
+            continue
+        for r in r_list:
+            for g in g_list:
+                pair_rows.append((g, r, c_val, d_val))
+    cross_df = pd.DataFrame(pair_rows, columns=['genre', 'region', 'c', 'd']).groupby(['genre', 'region'], as_index=False).agg(
+        movie_count=('d', 'count'),
+        avg_controversy=('c', 'mean'),
+        divergence_idx=('d', 'mean'),
+    )
+    cross_df['avg_controversy'] = cross_df['avg_controversy'].round(4)
+    cross_df['divergence_idx'] = cross_df['divergence_idx'].round(1)
+
+    return {
+        'region': region_df,
+        'genre': genre_df,
+        'cross': cross_df,
+        'rated_total': int(len(rated)),
+        'min_ratings': int(min_ratings),
+    }
+
+
 def service_benchmark():
     path = MEMBER3 / 'service-benchmark.json'
     if path.exists():
