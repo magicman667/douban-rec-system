@@ -5,6 +5,7 @@ import logging
 import math
 import os
 from pathlib import Path
+import re
 import sys
 import threading
 
@@ -122,6 +123,7 @@ def _attach_meta(movies):
             yr = int(extra['year'])
         enriched.append({
             **movie,
+            'title': re.sub(r'\s*-\s*电影$', '', str(movie.get('title') or '')),
             'year': yr,
             'rating_count': int(movie.get('rating_count') or rating_counts.get(mid, 0)),
             'douban_votes': int(movie.get('douban_votes') or extra.get('douban_votes', 0)),
@@ -312,6 +314,18 @@ def recommend(uid, genre=None, min_ratings=100, popularity_weight=0.16, region_s
 
 @st.cache_data(ttl=600, show_spinner=False)
 def search(query, avoid=True, min_ratings=50, popularity_weight=0.12):
+    # New intent-aware tri-route search (semantic + popular pool + concept tags); falls back to legacy path.
+    try:
+        import scene_search
+        with LOCK:
+            repo = backend()._repo()
+            smart = scene_search.smart_scene_search(repo, data.load_movie_meta(), query, avoid=avoid, top_k=10)
+        if len(smart) >= 4:
+            enriched = _attach_meta(smart)
+            with_cover = [m for m in enriched if _has_poster(m)]
+            return (with_cover + [m for m in enriched if not _has_poster(m)])[:10]
+    except Exception:
+        logging.exception('smart scene search failed, falling back to legacy semantic search')
     try:
         movies = call('search_by_scene', query_text=query, avoid_controversy=avoid, top_k=32, min_ratings=int(min_ratings))
     except TypeError:
