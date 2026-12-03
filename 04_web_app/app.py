@@ -6,6 +6,9 @@ import importlib
 from io import BytesIO
 import logging
 import os
+from pathlib import Path
+import re
+import time
 import urllib.parse
 
 from PIL import Image
@@ -246,10 +249,16 @@ h2, h3 { font-weight: 600 !important; color: #f1f5f9 !important; letter-spacing:
 }
 .pe-title {
   position: relative; z-index: 1;
-  font-size: 17px; font-weight: 800; line-height: 1.35; letter-spacing: 0.03em;
+  font-family: "Noto Serif CJK SC", "Songti SC", "STSong", "SimSun", Georgia, serif;
+  font-size: 18px; font-weight: 700; line-height: 1.4; letter-spacing: 0.06em;
   color: #f8fafc;
-  text-shadow: 0 3px 14px rgba(0, 0, 0, 0.65);
+  padding: 4px 10px;
+  text-shadow: 0 2px 6px rgba(0, 0, 0, 0.35);
   display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden;
+}
+.pe-title-short {
+  font-size: 20px;
+  letter-spacing: 0.14em;
 }
 .pe-rule {
   position: relative; z-index: 1;
@@ -428,11 +437,19 @@ GENRE_GRADIENTS = {
 }
 DEFAULT_GRADIENT = 'radial-gradient(circle at 70% 20%, rgba(56,189,248,0.16), transparent 55%), linear-gradient(155deg, #1b263b 0%, #0e1525 60%, #060913 100%)'
 
-DOUBAN_HOSTS = ('img1.doubanio.com', 'img2.doubanio.com', 'img9.doubanio.com', 'img3.doubanio.com')
+DOUBAN_HOSTS = ('img1.doubanio.com', 'img2.doubanio.com', 'img3.doubanio.com', 'img9.doubanio.com')
 POSTER_HEADERS = {
     'Referer': 'https://movie.douban.com/',
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36',
+    'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
 }
+POSTER_CACHE_DIR = Path(__file__).parent / 'runtime' / 'poster_cache'
+POSTER_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+_POSTER_MEM = {}
+_OG_IMG_RE = re.compile(
+    r'<meta[^>]+(?:property=["\']og:image["\'][^>]+content=["\']([^"\']+)["\']|content=["\']([^"\']+)["\'][^>]+property=["\']og:image["\'])',
+    re.I,
+)
 
 
 def _safe_url(url):
@@ -444,45 +461,158 @@ def _candidate_urls(url):
     parsed = urllib.parse.urlparse(url)
     candidates = [url]
     if parsed.netloc.endswith('.doubanio.com'):
+        # Try swapped CDN hosts + .webp + /m/ size variant (Douban migrated many legacy .jpg paths)
         for host in DOUBAN_HOSTS:
             if host != parsed.netloc:
                 candidates.append(parsed._replace(netloc=host).geturl())
-    return candidates
+        if parsed.path.endswith('.jpg'):
+            webp_path = parsed.path[:-4] + '.webp'
+            candidates.append(parsed._replace(path=webp_path).geturl())
+            for host in ('img9.doubanio.com', 'img3.doubanio.com', 'img1.doubanio.com'):
+                if host != parsed.netloc:
+                    candidates.append(parsed._replace(netloc=host, path=webp_path).geturl())
+        if '/s_ratio_poster/' in parsed.path:
+            m_path = parsed.path.replace('/s_ratio_poster/', '/m/')
+            candidates.append(parsed._replace(netloc='img9.doubanio.com', path=m_path).geturl())
+    seen, out = set(), []
+    for c in candidates:
+        if c not in seen:
+            seen.add(c)
+            out.append(c)
+    return out
 
 
-@st.cache_data(ttl=86400, show_spinner=False)
-def _fetch_poster_b64(url):
-    clean = _safe_url(url)
-    if not clean:
+def _download_and_encode(candidate):
+    try:
+        resp = requests.get(candidate, timeout=(2.2, 3.5), headers=POSTER_HEADERS)
+        if resp.status_code == 200 and resp.content and resp.headers.get('content-type', '').startswith('image/'):
+            if len(resp.content) <= 3_000_000:
+                try:
+                    with Image.open(BytesIO(resp.content)) as img:
+                        img = img.convert('RGB')
+                        img.thumbnail((240, 340), Image.Resampling.LANCZOS)
+                        buf = BytesIO()
+                        img.save(buf, format='JPEG', quality=78, optimize=True)
+                        return buf.getvalue()
+                except OSError:
+                    return resp.content
+    except requests.RequestException:
+        return b''
+    return b''
+
+
+def _heal_douban_poster_url(movie_id, title=''):
+    if not movie_id:
         return ''
-    for candidate in _candidate_urls(clean):
+    mid_str = str(int(movie_id))
+    api_headers = {
+        'User-Agent': POSTER_HEADERS['User-Agent'],
+        'Referer': 'https://movie.douban.com/',
+        'Accept': 'application/json, text/plain, */*',
+        'Accept-Language': 'zh-CN,zh;q=0.9',
+    }
+    # 1. Lightweight official Douban suggest endpoint matched strictly by exact movie_id
+    if title:
         try:
-            resp = requests.get(candidate, timeout=(1.5, 2.0), headers=POSTER_HEADERS)
-            if resp.status_code == 200 and resp.content and resp.headers.get('content-type', '').startswith('image/'):
-                if len(resp.content) <= 2_500_000:
-                    try:
-                        with Image.open(BytesIO(resp.content)) as img:
-                            img = img.convert('RGB')
-                            img.thumbnail((240, 340), Image.Resampling.LANCZOS)
-                            buf = BytesIO()
-                            img.save(buf, format='JPEG', quality=74, optimize=True)
-                            raw = buf.getvalue()
-                        return 'data:image/jpeg;base64,' + base64.b64encode(raw).decode('ascii')
-                    except OSError:
-                        mime = resp.headers.get('content-type', 'image/jpeg').split(';')[0]
-                        return f'data:{mime};base64,' + base64.b64encode(resp.content).decode('ascii')
-        except requests.RequestException:
-            continue
+            q = urllib.parse.quote(str(title).strip()[:30])
+            resp = requests.get(f'https://movie.douban.com/j/subject_suggest?q={q}', timeout=(2.5, 4.0), headers=api_headers)
+            if resp.status_code == 200:
+                items = resp.json()
+                if isinstance(items, list):
+                    for item in items:
+                        if str(item.get('id', '')).strip() == mid_str:
+                            u = _safe_url(item.get('img'))
+                            if u and 'movie_default' not in u:
+                                return u
+        except Exception:
+            pass
+    # 2. Fallback: subject page og:image meta tag
+    try:
+        page_headers = {
+            'User-Agent': POSTER_HEADERS['User-Agent'],
+            'Accept': 'text/html,application/xhtml+xml;q=0.9,*/*;q=0.8',
+            'Accept-Language': 'zh-CN,zh;q=0.9',
+        }
+        resp = requests.get(f'https://movie.douban.com/subject/{mid_str}/', timeout=(2.5, 4.0), headers=page_headers)
+        if resp.status_code == 200 and resp.text:
+            m = _OG_IMG_RE.search(resp.text)
+            if m:
+                u = _safe_url(m.group(1) or m.group(2))
+                if u and 'movie_default' not in u:
+                    return u
+    except requests.RequestException:
+        pass
+    return ''
+
+
+def _fetch_poster_b64(url, movie_id=None, title=''):
+    mid = int(movie_id) if movie_id else 0
+    clean = _safe_url(url)
+    cache_key = f'id:{mid}' if mid else clean
+    if not cache_key:
+        return ''
+
+    now = time.time()
+    cached = _POSTER_MEM.get(cache_key)
+    if cached is not None:
+        uri, ts = cached
+        if uri or (now - ts) < 120:
+            return uri
+
+    disk_path = (POSTER_CACHE_DIR / f'{mid}.jpg') if mid else None
+    if disk_path and disk_path.exists() and disk_path.stat().st_size > 800:
+        try:
+            raw = disk_path.read_bytes()
+            uri = 'data:image/jpeg;base64,' + base64.b64encode(raw).decode('ascii')
+            _POSTER_MEM[cache_key] = (uri, now)
+            return uri
+        except OSError:
+            pass
+
+    raw = b''
+    if clean:
+        for candidate in _candidate_urls(clean):
+            raw = _download_and_encode(candidate)
+            if raw:
+                break
+    if not raw and mid:
+        fresh = _heal_douban_poster_url(mid, title=title)
+        if fresh:
+            for candidate in _candidate_urls(fresh):
+                raw = _download_and_encode(candidate)
+                if raw:
+                    break
+
+    if raw:
+        if disk_path:
+            try:
+                disk_path.write_bytes(raw)
+            except OSError:
+                pass
+        uri = 'data:image/jpeg;base64,' + base64.b64encode(raw).decode('ascii')
+        _POSTER_MEM[cache_key] = (uri, now)
+        return uri
+
+    _POSTER_MEM[cache_key] = ('', now)
     return ''
 
 
 def _prefetch_posters(movies):
-    urls = list({str(m.get('cover_url') or '').strip() for m in movies if _safe_url(m.get('cover_url'))})
-    if not urls:
+    items = []
+    seen = set()
+    for m in movies:
+        mid = int(m.get('movie_id') or 0)
+        url = _safe_url(m.get('cover_url'))
+        ttl = data.clean_title(m.get('title'))
+        key = f'id:{mid}' if mid else url
+        if key and key not in seen:
+            seen.add(key)
+            items.append((key, url, mid, ttl))
+    if not items:
         return {}
-    with ThreadPoolExecutor(max_workers=min(10, len(urls))) as pool:
-        results = list(pool.map(_fetch_poster_b64, urls))
-    return dict(zip(urls, results))
+    with ThreadPoolExecutor(max_workers=min(5, len(items))) as pool:
+        results = list(pool.map(lambda it: _fetch_poster_b64(it[1], it[2], it[3]), items))
+    return dict(zip([it[0] for it in items], results))
 
 
 def _fmt_votes(votes, rating_count):
@@ -498,9 +628,12 @@ def _fmt_votes(votes, rating_count):
 
 def _poster_html(movie, poster_cache=None):
     url = _safe_url(movie.get('cover_url'))
-    title = html.escape(data.clean_title(movie.get('title')))
+    mid = int(movie.get('movie_id') or 0)
+    raw_title = data.clean_title(movie.get('title'))
+    title = html.escape(raw_title)
     genre = str(movie.get('main_genre') or '电影')
-    data_uri = (poster_cache.get(url) if poster_cache is not None else _fetch_poster_b64(url)) if url else ''
+    cache_key = f'id:{mid}' if mid else url
+    data_uri = (poster_cache.get(cache_key) if poster_cache is not None else _fetch_poster_b64(url, mid, raw_title)) if cache_key else ''
     if data_uri:
         return f'<img class="poster-img" src="{data_uri}" alt="{title}">'
 
@@ -509,13 +642,18 @@ def _poster_html(movie, poster_cache=None):
     year = year if year and year != 'None' else ''
     directors = str(movie.get('directors') or '').strip()
     director = directors.split('/')[0].strip() if directors else ''
-    crew = html.escape(' · '.join(p for p in [year, genre, director] if p) or genre)
+    actors = str(movie.get('actors') or '').strip()
+    actor = actors.split('/')[0].strip() if actors else ''
     kicker = html.escape(' · '.join(p for p in [genre, year] if p) or 'CINEPULSE ARCHIVE')
+    crew_text = f'导演 · {director}' if director else (f'主演 · {actor}' if actor else '经典片库')
+    crew = html.escape(crew_text)
+    display_title = f'《{title}》' if len(raw_title) <= 2 else title
+    title_cls = 'pe-title pe-title-short' if len(raw_title) <= 2 else 'pe-title'
     heat_txt = _fmt_votes(movie.get('douban_votes', 0), movie.get('rating_count', 0))
     return (
         f'<div class="poster-editorial" style="background:{grad}">'
         f'<div class="pe-kicker">{kicker}</div>'
-        f'<div class="pe-title">{title}</div>'
+        f'<div class="{title_cls}">{display_title}</div>'
         f'<div class="pe-rule"></div>'
         f'<div class="pe-crew">{crew}</div>'
         f'<div class="pe-heat">🔥 {heat_txt}</div>'
@@ -659,29 +797,41 @@ def detail():
         div_idx, div_lbl, div_col, _ = data.divergence_tier(c_val)
         active_tau = float(st.session_state.get('active_tau', 0.28))
         active_label = str(st.session_state.get('active_user_label', '稳妥防雷派'))
-        tau_idx = data.divergence_index(active_tau)
+        guard_idx = data.guard_threshold_index(active_tau)
         votes = int(extra.get('douban_votes') or 0)
         sample_cnt = int(extra.get('rating_count') or movie.get('rating_count') or 0)
-        verdict = '超出防雷线' if div_idx > tau_idx else ('安全可看' if div_idx <= 35 else '在耐受内')
+
+        if div_idx <= 35:
+            verdict, v_sub, v_color = '安全可看', f'{active_label} · 稳妥共识区', 'normal'
+            gauge_foot = f'属于口碑一致区间（≤35 分），远低于当前警戒线 {guard_idx} 分 → 放心观看'
+        elif div_idx <= guard_idx:
+            if active_tau > 0.50 and div_idx >= 70:
+                verdict, v_sub, v_color = '契合猎奇', f'{active_label} · 偏好两极佳作', 'normal'
+                gauge_foot = f'高分歧两极作品，正好契合猎奇探索画像（耐受≤{guard_idx} 分）→ 值得一试'
+            else:
+                verdict, v_sub, v_color = '在耐受内', f'{active_label} 耐受≤{guard_idx}', 'normal'
+                gauge_foot = f'位于当前画像耐受区间内（余量 {guard_idx - div_idx} 分）→ 可放心观看'
+        elif div_idx < 70 and score >= 3.6:
+            verdict, v_sub, v_color = '温和分化', f'略超警戒线({guard_idx}) · 高分可看', 'off'
+            gauge_foot = f'略高于当前警戒线 {div_idx - guard_idx} 分，但口碑达 ★{score:.2f} 且未触 70 高危红线 → 按喜好观看'
+        else:
+            verdict, v_sub, v_color = '超出防雷线', f'{active_label} 警戒线≤{guard_idx}', 'inverse'
+            gauge_foot = f'超出当前画像防雷警戒线 {div_idx - guard_idx} 分 → 建议先看正反短评或下方零差评平替'
 
         m1, m2, m3, m4 = st.columns(4)
         m1.metric('贝叶斯口碑', f'{score:.2f} / 5', f'{data.genre_rank_label(z_val)} · Z {z_val:+.2f}')
-        m2.metric('分歧指数', f'{div_idx} / 100', f'{div_lbl} · C={c_val:.3f}', delta_color='inverse' if c_val >= 0.50 else 'off')
+        m2.metric('分歧指数', f'{div_idx} / 100', f'{div_lbl} · C={c_val:.3f}', delta_color='inverse' if div_idx >= 70 else 'off')
         m3.metric('豆瓣全站热度', _fmt_votes(votes, sample_cnt) if votes > 0 else '未收录全站数', f'建模样本 {sample_cnt:,} 条 (80%训练集)', delta_color='off')
-        m4.metric('当前画像判定', verdict, f'{active_label} 耐受≤{tau_idx}', delta_color='inverse' if div_idx > tau_idx else 'normal')
+        m4.metric('当前画像判定', verdict, v_sub, delta_color=v_color)
 
-        if div_idx > tau_idx:
-            gauge_foot = f'超出当前画像耐受线 {div_idx - tau_idx} 分 → 算法触发非对称防雷降权'
-        else:
-            gauge_foot = f'位于当前画像耐受区间内（余量 {tau_idx - div_idx} 分）→ 放心观看'
         st.markdown(
             f'<div class="div-gauge">'
             f'<div class="div-gauge-head">'
             f'<span><b>⚖️ 口碑分歧标尺</b>（本片 <b style="color:{div_col}">{div_idx}/100 · {div_lbl}</b>）</span>'
-            f'<span style="color:#38bdf8">蓝色竖线 = {html.escape(active_label)} 防雷线 ({tau_idx})</span>'
+            f'<span style="color:#38bdf8">蓝色竖线 = {html.escape(active_label)} 防雷警戒线 ({guard_idx})</span>'
             f'</div>'
             f'<div class="div-gauge-track">'
-            f'<div class="div-gauge-tau" style="left:{tau_idx}%"></div>'
+            f'<div class="div-gauge-tau" style="left:{guard_idx}%"></div>'
             f'<div class="div-gauge-dot" style="left:{div_idx}%;border-color:{div_col}"></div>'
             f'</div>'
             f'<div class="div-gauge-ticks">'
@@ -917,10 +1067,10 @@ def hall():
             st.session_state['active_user_label'] = user_label
             st.session_state['active_uid'] = int(user_info['user_id'])
             st.session_state['active_ranker'] = ranker_key
-            tau_idx = data.divergence_index(tau)
+            guard_idx = data.guard_threshold_index(tau)
             k1, k2, k3, k4 = st.columns(4, gap='small')
             k1.metric('当前画像', user_label, f'档案 #{user_info["user_id"]}')
-            k2.metric('分歧耐受上限', f'{tau_idx} / 100', f'原始 τ={tau:.2f} · ' + ('拦截 ≥35 分' if tau < 0.28 else ('专探 ≥70 分两极片' if tau > 0.50 else '拦截 ≥70 分高危片')))
+            k2.metric('防雷警戒线', f'{guard_idx} / 100', f'基准 τ={tau:.2f} · ' + ('推荐严选 ≤35 绿标' if tau < 0.28 else ('专探 ≥70 两极片' if tau > 0.50 else '拦截 ≥70 高危片')))
             k3.metric('偏好题材', top_pref, f'历史 {int(user_info.get("rating_count", 0)):,} 部')
             k4.metric('当前精排引擎', f'{ranker_key} · {pop_mode}', f'{ranker_desc} · {rec_region}')
 

@@ -82,6 +82,17 @@ def divergence_tier(controversy):
     return (idx, '两极争议', '#f43f5e', '两极')
 
 
+def guard_threshold_index(tau):
+    """Relaxed user-facing guard line on 0-100 scale (adds natural comfort buffer over raw tau)."""
+    t = float(tau or 0.28)
+    raw_idx = divergence_index(t)
+    if t < 0.28:
+        return min(60, max(55, raw_idx + 22))
+    if t <= 0.50:
+        return min(70, max(65, raw_idx + 21))
+    return min(92, max(85, raw_idx + 12))
+
+
 def genre_rank_label(z_score):
     try:
         z = float(z_score or 0.0)
